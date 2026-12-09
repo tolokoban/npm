@@ -5,6 +5,10 @@ Options -Indexes
 
 <IfModule mod_rewrite.c>
     RewriteEngine On
+    # Required on shared hosts (IONOS...): without it, the rewritten path
+    # gets the physical folder prepended, which loops until Apache gives up
+    # with a 500 error.
+    RewriteBase /
     # PHP-FPM / CGI often hide the Authorization header from PHP.
     RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
     RewriteRule ^index\.php$ - [L]

@@ -14,13 +14,23 @@
  *   PUT  /-/package/<name>/dist-tags/<tag>   set a dist-tag (auth)
  *   DELETE /-/package/<name>/dist-tags/<tag> remove a dist-tag (auth)
  *
- * <name> may be scoped: "@scope/name", or URL-encoded "@scope%2fname".
- * Packages that are not hosted here are redirected to the upstream registry.
+ * Only the packages whose name starts with LOCAL_PREFIX ("tolokoban.") live
+ * here: a missing one is a 404, never looked up elsewhere, so nobody can
+ * substitute a package of the same name published on npmjs.org. Requests for
+ * any other package are redirected to the upstream registry (reads) or
+ * refused (writes).
  */
 
 declare(strict_types=1);
 
+// Shared hosts rarely give access to the PHP error log: write it next to
+// this file instead (the .htaccess keeps it unreachable from the web).
+ini_set('log_errors', '1');
+ini_set('display_errors', '0');
+ini_set('error_log', __DIR__ . '/php-errors.log');
+
 const STORAGE = __DIR__ . '/storage';
+const LOCAL_PREFIX = 'tolokoban.';
 const NAME_RE = '/^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/';
 const FILE_RE = '/^[A-Za-z0-9][A-Za-z0-9._~+-]*\.tgz$/';
 const VERSION_RE = '/^[0-9A-Za-z][0-9A-Za-z.+-]*$/';
@@ -68,11 +78,16 @@ function route(array $config): void
         }
         if ($rest === 'whoami') {
             expectMethod($method, 'GET');
-            sendJson(200, ['username' => requireAuth($config)]);
+            sendJson(200, ['username' => requireAuth()]);
             return;
         }
         if (preg_match('#^package/(.+)/dist-tags(?:/([^/]+))?$#', $rest, $m)) {
-            distTags($config, $method, packageName($m[1]), $m[2] ?? null);
+            $name = packageName($m[1]);
+            if (!isLocal($name)) {
+                forwardUpstream($config, $method, $name, '-/package/', '/dist-tags' . (isset($m[2]) ? "/$m[2]" : ''));
+                return;
+            }
+            distTags($config, $method, $name, $m[2] ?? null);
             return;
         }
         throw new HttpError(404, 'Not found');
@@ -81,12 +96,22 @@ function route(array $config): void
     // Tarball: <name>/-/<file>
     $pos = strpos($path, '/-/');
     if ($pos !== false) {
+        $name = packageName(substr($path, 0, $pos));
+        $file = substr($path, $pos + 3);
+        if (!isLocal($name)) {
+            forwardUpstream($config, $method, $name, '', "/-/$file");
+            return;
+        }
         expectMethod($method, 'GET');
-        serveTarball(packageName(substr($path, 0, $pos)), substr($path, $pos + 3));
+        serveTarball($name, $file);
         return;
     }
 
     if (preg_match(NAME_RE, $path)) {
+        if (!isLocal($path)) {
+            forwardUpstream($config, $method, $path);
+            return;
+        }
         if ($method === 'PUT') {
             publish($config, $path);
             return;
@@ -99,8 +124,14 @@ function route(array $config): void
     // <name>/<version or tag>
     $slash = strrpos($path, '/');
     if ($slash !== false) {
+        $name = packageName(substr($path, 0, $slash));
+        $version = substr($path, $slash + 1);
+        if (!isLocal($name)) {
+            forwardUpstream($config, $method, $name, '', "/$version");
+            return;
+        }
         expectMethod($method, 'GET');
-        serveVersion(packageName(substr($path, 0, $slash)), substr($path, $slash + 1));
+        serveVersion($name, $version);
         return;
     }
 
@@ -127,6 +158,29 @@ function expectMethod(string $method, string $expected): void
     if ($method !== $expected) throw new HttpError(405, "Method $method not allowed here");
 }
 
+/** Packages whose name starts with LOCAL_PREFIX are hosted here. */
+function isLocal(string $name): bool
+{
+    return str_starts_with($name, LOCAL_PREFIX);
+}
+
+/**
+ * A request about a package that is not hosted here: redirect the reads to
+ * the upstream registry, refuse the writes.
+ * The URL is "<upstream>/<prefix><name><suffix>".
+ */
+function forwardUpstream(array $config, string $method, string $name, string $prefix = '', string $suffix = ''): void
+{
+    if ($method !== 'GET') {
+        throw new HttpError(403, 'Only the packages named "' . LOCAL_PREFIX . '*" can be published here');
+    }
+    $upstream = $config['upstream'];
+    if (!$upstream) throw new HttpError(404, "Package $name not found");
+    $encode = fn(string $part) => implode('/', array_map('rawurlencode', explode('/', $part)));
+    $encodedName = str_replace('%40', '@', rawurlencode($name));
+    header('Location: ' . rtrim($upstream, '/') . '/' . $encode($prefix) . $encodedName . $encode($suffix), true, 302);
+}
+
 function packageName(string $name): string
 {
     if (!preg_match(NAME_RE, $name)) throw new HttpError(400, 'Invalid package name');
@@ -139,14 +193,7 @@ function packageName(string $name): string
 
 function servePackument(array $config, string $name): void
 {
-    $pk = readPackument($name);
-    if ($pk === null) {
-        $upstream = $config['upstream'];
-        if (!$upstream) throw new HttpError(404, "Package $name not found");
-        $encoded = str_replace('%40', '@', rawurlencode($name));
-        header('Location: ' . rtrim($upstream, '/') . '/' . $encoded, true, 302);
-        return;
-    }
+    $pk = readPackument($name) ?? throw new HttpError(404, "Package $name not found");
     header('Cache-Control: no-cache');
     sendJson(200, $pk);
 }
@@ -221,7 +268,7 @@ HTML;
 
 function publish(array $config, string $name): void
 {
-    requireAuth($config);
+    requireAuth();
     $body = json_decode((string)file_get_contents('php://input'));
     if (!$body instanceof stdClass) throw new HttpError(400, 'Invalid JSON body');
     if (($body->name ?? null) !== $name) throw new HttpError(400, 'Package name does not match the URL');
@@ -313,7 +360,7 @@ function distTags(array $config, string $method, string $name, ?string $tag): vo
     if ($tag === null || ($method !== 'PUT' && $method !== 'DELETE')) {
         throw new HttpError(405, "Method $method not allowed here");
     }
-    requireAuth($config);
+    requireAuth();
     $lock = lockPackage($name);
     try {
         $pk = readPackument($name) ?? throw new HttpError(404, "Package $name not found");
@@ -340,8 +387,12 @@ function distTags(array $config, string $method, string $name, ?string $tag): vo
 /* Authentication                                                            */
 /* ------------------------------------------------------------------------ */
 
-/** Returns the name of the user owning the token, or throws. */
-function requireAuth(array $config): string
+/**
+ * Returns the name of the token (usually the machine it was created on),
+ * or throws. Tokens are stored in tokens.json, managed by `npm run token`:
+ *   { "<name>": { "hash": "<sha256 of the token>", "created": "<ISO date>" } }
+ */
+function requireAuth(): string
 {
     $header = $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
     if ($header === '' && function_exists('getallheaders')) {
@@ -354,8 +405,11 @@ function requireAuth(array $config): string
         throw new HttpError(401, 'Authentication required');
     }
     $hash = hash('sha256', $m[1]);
-    foreach ($config['tokens'] as $user => $tokenHash) {
-        if (is_string($tokenHash) && hash_equals(strtolower($tokenHash), $hash)) return (string)$user;
+    $file = __DIR__ . '/tokens.json';
+    $tokens = is_file($file) ? json_decode((string)file_get_contents($file), true) : [];
+    foreach (is_array($tokens) ? $tokens : [] as $name => $token) {
+        $tokenHash = $token['hash'] ?? null;
+        if (is_string($tokenHash) && hash_equals(strtolower($tokenHash), $hash)) return (string)$name;
     }
     throw new HttpError(403, 'Invalid token');
 }
@@ -434,7 +488,6 @@ function loadConfig(): array
     if (!is_array($config)) throw new RuntimeException('config.php must return an array');
     return $config + [
         'baseUrl' => null,
-        'tokens' => [],
         'upstream' => 'https://registry.npmjs.org',
     ];
 }

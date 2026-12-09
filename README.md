@@ -1,44 +1,74 @@
 # npm
 
-Self-hosted npm registry for the `@tolokoban/*` packages, served by a small PHP script
+Self-hosted npm registry for the `tolokoban.*` packages, served by a small PHP script
 at <https://npm.tolokoban.org/>.
 
 - `pnpm add` / `npm install` work as usual, with version ranges (`^1.2.0`) and dist-tags.
 - `pnpm publish` / `npm publish` need a token.
-- Packages that are not hosted here (for instance the `@tolokoban/*` packages already on
-  npmjs.org) are redirected to <https://registry.npmjs.org>, so one scope can live in both places.
-  If a package exists in both, the one hosted here wins.
+- Only the packages whose name starts with `tolokoban.` (for instance `tolokoban.ui`) are hosted
+  here. If one of them doesn't exist, the registry answers 404 and never looks it up on
+  npmjs.org: nobody can slip in a package of the same name published there.
+- Every other package is redirected to <https://registry.npmjs.org>. Publishing a package with
+  another name is refused.
 - Published versions cannot be overwritten. The server does not support unpublishing.
+
+## Why `tolokoban.*` and not `@tolokoban/*`?
+
+npm and pnpm ask for a scoped package as `@scope%2fname`, with an encoded slash. Apache refuses
+encoded slashes (404 before PHP is even called) unless `AllowEncodedSlashes NoDecode` is set in
+the virtual host. That setting has no effect in `.htaccess`, and the shared hosting of
+npm.tolokoban.org (IONOS) doesn't allow it. So:
+
+- the packages hosted here can't be scoped;
+- scoped dependencies (`@types/node`, `@babel/core`…) can't go through this registry either:
+  each project's `.npmrc` sends their scopes straight to npmjs.org (see below).
 
 ## Using the registry in a project
 
-### Installing packages
+### `.npmrc` of the project
 
-Add this line to the `.npmrc` file of the project (create the file next to `package.json` if needed):
+Next to `package.json`:
 
 ```ini
-@tolokoban:registry=https://npm.tolokoban.org/
+registry=https://npm.tolokoban.org/
+@types:registry=https://registry.npmjs.org/
+@babel:registry=https://registry.npmjs.org/
+# …one line per scope used by the project, including indirect dependencies
 ```
 
-Then:
+The first line sends every request to this registry: it serves the `tolokoban.*` packages and
+redirects the other unscoped ones to npmjs.org. The other lines send each scope straight to
+npmjs.org. **If you add a dependency from a new scope, add its line**, or npm answers 404 for
+`@scope%2fname`.
+
+`npm run migrate` writes this file for you (see "Migrating the projects" below).
+
+### Installing packages
 
 ```sh
-pnpm add @tolokoban/my-lib
+npm install tolokoban.ui
 ```
 
-Only the `@tolokoban/*` packages are requested from this registry. Every other dependency still
-comes from npmjs.org. Reading is public, so you don't need a token to install packages.
+To keep the old import paths, install it under an alias:
+
+```sh
+npm install @tolokoban/ui@npm:tolokoban.ui
+```
+
+`package.json` then contains `"@tolokoban/ui": "npm:tolokoban.ui@^0.26.0"` and the code still
+imports `@tolokoban/ui`. Reading is public, so you don't need a token to install packages.
 
 ### Publishing packages
 
-1. The package name must use the scope: `"name": "@tolokoban/my-lib"` in `package.json`.
-2. Put the token in your **user** `~/.npmrc` (never commit it):
+1. The package name must start with `tolokoban.`: `"name": "tolokoban.my-lib"` in `package.json`.
+2. Your **user** `~/.npmrc` must contain the token. `npm run token` writes it there (see
+   "Server setup"). Never commit it:
 
    ```ini
    //npm.tolokoban.org/:_authToken=YOUR_TOKEN
    ```
 
-3. Make sure the project's `.npmrc` contains the `@tolokoban:registry=…` line (see above).
+3. The project's `.npmrc` must contain `registry=https://npm.tolokoban.org/` (see above).
    You can also add this to `package.json`, so the package can never be published to npmjs.org
    by mistake:
 
@@ -61,57 +91,48 @@ Other useful commands:
 
 ```sh
 npm whoami --registry https://npm.tolokoban.org/       # check your token
-npm view @tolokoban/my-lib versions                     # list published versions
-npm dist-tag add @tolokoban/my-lib@2.0.0-beta.1 beta    # manage dist-tags
+npm view tolokoban.my-lib versions                      # list published versions
+npm dist-tag add tolokoban.my-lib@2.0.0-beta.1 beta     # manage dist-tags
 ```
 
-> **Note:** if a project should keep publishing to npmjs.org, don't put the
-> `@tolokoban:registry` line in your user `~/.npmrc`. Keep it in each project's own `.npmrc`.
+## Migrating the projects
+
+`npm run migrate` moves the projects of `~/Code/github` from `@tolokoban/*` to `tolokoban.*`:
+
+```sh
+npm run migrate                       # show what would change (nothing is written)
+npm run migrate -- --apply            # do it, after confirmation
+npm run migrate -- --root <folder>    # crawl another folder
+```
+
+It looks at every `package.json` that git doesn't ignore (`node_modules` is skipped) and:
+
+1. renames the packages `@tolokoban/x` to `tolokoban.x`;
+2. rewrites the dependencies on them as aliases: `"@tolokoban/ui": "^0.9.0"` becomes
+   `"@tolokoban/ui": "npm:tolokoban.ui@^0.9.0"`, so the source code doesn't change.
+   `file:`, `link:`, `workspace:`, git and URL dependencies are kept as they are;
+3. writes the `.npmrc` described above next to each `package.json` that publishes a renamed
+   package or depends on one. The scopes are read from `package.json`, the lockfiles and
+   `node_modules`. The other lines of an existing `.npmrc` are kept.
+
+In each git repository, everything uncommitted is first committed as "Before npm.tolokoban.org"
+(`node_modules` excepted), then the changes are committed as "After npm.tolokoban.org". Git hooks
+are skipped. Folders that are not in a git repository are reported, never changed. Running it
+again is safe: what is already migrated is left alone.
+
+Afterwards, publish the renamed packages (the script lists them, publish the lowest-level
+libraries first), then run `npm install` in the projects that depend on them: the lockfiles are
+not updated by the script.
 
 ## Server setup (first time)
 
 ### 1. Apache
 
-Two settings are needed in the **virtual host** of `npm.tolokoban.org`.
-`AllowEncodedSlashes` has no effect in `.htaccess`.
+The server needs `mod_rewrite` and PHP ≥ 8.1. [`www/.htaccess`](www/.htaccess) sends every request
+to `index.php`; it sets `RewriteBase /`, without which shared hosts like IONOS loop on the rewrite
+until they answer 500.
 
-```apache
-<VirtualHost *:443>
-    ServerName npm.tolokoban.org
-    DocumentRoot /path/to/npm.tolokoban.org
-
-    # Scoped package names are requested as "@tolokoban%2fmy-lib".
-    # Without this, Apache answers 404 before PHP is even called.
-    AllowEncodedSlashes NoDecode
-
-    <Directory /path/to/npm.tolokoban.org>
-        AllowOverride All
-    </Directory>
-</VirtualHost>
-```
-
-The server needs `mod_rewrite` and PHP ≥ 8.1.
-
-On shared hosting (like IONOS / 1&1) you usually can't edit the vhost.
-`npm run deploy` checks whether encoded slashes reach PHP and prints a warning if they don't.
-In that case, ask your host to set `AllowEncodedSlashes NoDecode` for the domain.
-Nothing in `.htaccess` can work around it.
-
-### 2. Token and configuration
-
-```sh
-npm run token
-```
-
-This prints a random token and its SHA-256 hash.
-
-- Put the **token** in your `~/.npmrc` (see "Publishing packages").
-- Copy `www/config.example.php` to `www/config.php` (ignored by git) and put the **hash** in it.
-  The server stores only the hash.
-
-You can list more than one user/token in `config.php`. To revoke a token, remove its line and deploy.
-
-### 3. Deployment
+### 2. Deployment
 
 The connection settings are in [`deploy.json`](deploy.json):
 
@@ -139,33 +160,71 @@ The deploy script:
 
 1. uploads `www/maintenance.php` as `index.php`, so the registry answers `503` (npm and pnpm retry
    automatically);
-2. uploads all the other files of `www/` (including `config.php`);
+2. uploads all the other files of `www/`;
 3. uploads `www/index.php` last, which brings the registry back;
-4. checks that scoped package names reach PHP (see "Apache" above).
+4. checks that the registry answers: `/tolokoban.deploy-check` must get a 404 in JSON from PHP,
+   and `/left-pad` a redirect to npmjs.org. Otherwise it prints a warning.
 
 If the deployment fails halfway, the site stays in maintenance. Run `npm run deploy` again.
 
-The PHP script stores the packages in the `storage/` folder next to `index.php`. It creates the
-folder itself, so the web server needs write access there. The deploy script never touches it,
-so **back it up**: it holds every published version.
+It never touches the remote `tokens.json` (managed by `npm run token`) or the `storage/` folder.
+The PHP script stores the packages in `storage/`, next to `index.php`. It creates the folder
+itself, so the web server needs write access there. **Back it up**: it holds every published
+version.
+
+PHP errors are written to `php-errors.log`, next to `index.php` on the server (shared hosts rarely
+give access to their error log). It can't be downloaded from the web: read it over SFTP.
+
+### 3. Tokens
+
+Each machine that publishes has its own token, so you can revoke one without disturbing the others.
+The server stores only the SHA-256 hashes of the tokens, in `tokens.json` next to `index.php`.
+The tokens themselves live only in each machine's `~/.npmrc`.
+
+```sh
+npm run token                     # create (or replace) the token of this machine
+npm run token -- --name laptop    # same, with another name than the hostname
+npm run token -- list             # list the tokens (the one in ~/.npmrc is marked)
+npm run token -- revoke laptop    # revoke a token, for instance of a lost machine
+```
+
+Every command connects with the same SFTP settings as `npm run deploy`. Before changing anything,
+it says what it is about to do and asks for confirmation.
+
+Creating a token:
+
+1. generates a random token named after the machine (its hostname, or `--name`);
+2. adds its hash to `tokens.json` on the server, or replaces the previous token with the same
+   name (the old one stops working). The other machines' tokens are not changed;
+3. adds or replaces the `//npm.tolokoban.org/:_authToken=…` line in your `~/.npmrc`, keeping the
+   other lines (if `~/.npmrc` is a symlink, its target is updated);
+4. checks that the server accepts the new token. `npm whoami` then answers the token's name.
+
+To set up a new machine, clone this repository there and run `npm install` and `npm run token`.
+If you revoke the token of the machine you're working on, its line is also removed from `~/.npmrc`.
+
+The other settings (`baseUrl`, `upstream`) are in `www/config.php`, which holds no secret.
+It is committed and uploaded by `npm run deploy`.
 
 ### 4. Check
 
 ```sh
 curl https://npm.tolokoban.org/-/ping                     # → {}
-npm whoami --registry https://npm.tolokoban.org/          # → tolokoban
+npm whoami --registry https://npm.tolokoban.org/          # → the name of this machine's token
 ```
 
 Open <https://npm.tolokoban.org/> in a browser to see the hosted packages.
 
 ## Files
 
-| Path                     | Role                                                   |
-| ------------------------ | ------------------------------------------------------ |
-| `www/index.php`          | The registry.                                          |
-| `www/maintenance.php`    | Uploaded as `index.php` during deployments (HTTP 503). |
-| `www/.htaccess`          | Sends every request to `index.php`.                    |
-| `www/config.example.php` | Template for `www/config.php`.                         |
-| `scripts/deploy.mjs`     | `npm run deploy`.                                      |
-| `deploy.json`            | Deployment settings (SFTP).                            |
-| `scripts/token.mjs`      | `npm run token`.                                       |
+| Path                  | Role                                                         |
+| --------------------- | ------------------------------------------------------------ |
+| `www/index.php`       | The registry.                                                |
+| `www/maintenance.php` | Uploaded as `index.php` during deployments (HTTP 503).       |
+| `www/.htaccess`       | Sends every request to `index.php`.                          |
+| `www/config.php`      | Settings: public URL, upstream registry.                     |
+| `scripts/deploy.mjs`  | `npm run deploy`.                                            |
+| `deploy.json`         | Deployment settings (SFTP).                                  |
+| `scripts/token.mjs`   | `npm run token`.                                             |
+| `scripts/migrate.mjs` | `npm run migrate`: moves the projects to `tolokoban.*`.      |
+| `scripts/sftp.mjs`    | SFTP connection and prompts shared by the scripts.           |

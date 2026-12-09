@@ -6,7 +6,8 @@
     "type": "module",
     "scripts": {
         "deploy": "node scripts/deploy.mjs",
-        "token": "node scripts/token.mjs"
+        "token": "node scripts/token.mjs",
+        "migrate": "node scripts/migrate.mjs"
     },
     "author": "Tolokoban",
     "license": "GPL-3.0",
