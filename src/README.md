@@ -60,8 +60,15 @@ registry=https://npm.tolokoban.org/
 npm.tolokoban.org serves the `tolokoban.*` packages and redirects the other unscoped ones to
 npmjs.org. Its web server refuses the scoped names (`@scope%2fname`), so each scope must come
 straight from npmjs.org. The scopes are read from the `package.json`, the lockfiles
-(`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`…) and `node_modules`. `@types` is always
-there.
+(`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`…), `node_modules` and the **whole dependency
+tree**: an unscoped dependency often depends on scoped packages (`jest` → `@babel/core`…), which
+npm would ask npm.tolokoban.org for. `@types` is always there.
+
+The tree is read from the registries (npmjs.org, and npm.tolokoban.org for `tolokoban.*`), and
+cached in `~/.cache/tolokoban.npm/dependencies.json` (`$XDG_CACHE_HOME` if set): the dependencies
+of a given version of a package are only downloaded once, and the version picked for a range is
+kept for a day. Delete the file to start again. The scopes that the `.npmrc` sends to another
+registry are not walked.
 
 The other lines of the `.npmrc` (tokens…) are kept, and so are the scopes it already sends to
 another registry than npmjs.org.

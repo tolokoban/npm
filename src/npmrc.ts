@@ -8,12 +8,16 @@
  * npm asks for the scoped packages as "@scope%2fname", which the web server
  * of npm.tolokoban.org refuses: each scope must come straight from npmjs.org.
  * The other lines of the .npmrc (tokens…) are kept.
+ *
+ * The scopes are looked for in the whole dependency tree: an unscoped
+ * dependency can depend on a scoped package, which npm would ask
+ * npm.tolokoban.org for.
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
-import { REGISTRY, type PackageFile, dependencyNames } from "./package.js"
+import { OLD_SCOPE, REGISTRY, type PackageFile, dependencyNames } from "./package.js"
+import { NPMJS, type TreeResult } from "./tree.js"
 
-const NPMJS = "https://registry.npmjs.org/"
 /** Always routed to npmjs.org, even if not used yet: almost every project ends up needing it. */
 const BASE_SCOPES = ["@types"]
 const MARK_START = "# --- npm.tolokoban.org (written by `npx tolokoban.npm`) ---"
@@ -36,14 +40,37 @@ export interface NpmrcResult {
     otherScopes: string[]
 }
 
+const scopeOf = (name: string) => name.match(SCOPE_RE)?.[1]?.toLowerCase()
+
+/** The scopes that the .npmrc in `dir` sends to another registry than npmjs.org or npm.tolokoban.org. */
+export function foreignScopes(dir: string): Set<string> {
+    const scopes = new Set<string>()
+    const old = readIfExists(join(dir, ".npmrc")).replace(BLOCK_RE, "")
+    for (const match of old.matchAll(/^\s*(@[^:\s]+):registry\s*=\s*(\S+)/gm)) {
+        const url = match[2] ?? ""
+        if (match[1] && !url.includes("npm.tolokoban.org") && !url.includes("registry.npmjs.org")) {
+            scopes.add(match[1].toLowerCase())
+        }
+    }
+    return scopes
+}
+
+/** The packages of these scopes are not walked: they don't come from npmjs.org. */
+export function isWalked(name: string, foreign: Set<string>): boolean {
+    if (name.startsWith(OLD_SCOPE)) return false
+    const scope = scopeOf(name)
+    return !scope || !foreign.has(scope)
+}
+
 /** Scopes ("@babel"…) used by the project in `dir`, including the indirect dependencies. */
-function projectScopes(pkg: PackageFile, dir: string, previousBlock: string): Set<string> {
+function projectScopes(pkg: PackageFile, dir: string, previousBlock: string, tree: TreeResult): Set<string> {
     const scopes = new Set(BASE_SCOPES)
     const add = (name: string) => {
-        const scope = name.match(SCOPE_RE)?.[1]
-        if (scope) scopes.add(scope.toLowerCase())
+        const scope = scopeOf(name)
+        if (scope) scopes.add(scope)
     }
     dependencyNames(pkg).forEach(add)
+    tree.names.forEach(add)
     const lockText = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"]
         .map((name) => readIfExists(join(dir, name)))
         .join("\n")
@@ -64,14 +91,14 @@ function projectScopes(pkg: PackageFile, dir: string, previousBlock: string): Se
     return scopes
 }
 
-/** The new content of the .npmrc next to `pkg`. */
-export function migrateNpmrc(pkg: PackageFile, dir: string): NpmrcResult {
+/** The new content of the .npmrc next to `pkg`; `tree` is its dependency tree. */
+export function migrateNpmrc(pkg: PackageFile, dir: string, tree: TreeResult): NpmrcResult {
     const file = join(dir, ".npmrc")
     const created = !existsSync(file)
     const old = readIfExists(file)
     const eol = old.includes("\r\n") ? "\r\n" : "\n"
     const previousBlock = old.match(BLOCK_RE)?.[0] ?? ""
-    const scopes = projectScopes(pkg, dir, previousBlock)
+    const scopes = projectScopes(pkg, dir, previousBlock, tree)
     const otherScopes: string[] = []
 
     const lines = old

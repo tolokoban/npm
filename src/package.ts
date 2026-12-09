@@ -141,12 +141,20 @@ export function migratePackage(pkg: PackageFile): MigrationResult {
     return result
 }
 
-/** The names of all the dependencies, in every dependency field. */
-export function dependencyNames(pkg: PackageFile): string[] {
-    const names: string[] = []
+/** All the dependencies ([name, spec]), in every dependency field. */
+export function dependencyEntries(pkg: PackageFile): [string, string][] {
+    const entries: [string, string][] = []
     for (const field of DEP_FIELDS) {
         const deps = pkg.json[field]
-        if (typeof deps === "object" && deps !== null && !Array.isArray(deps)) names.push(...Object.keys(deps))
+        if (typeof deps !== "object" || deps === null || Array.isArray(deps)) continue
+        for (const [name, spec] of Object.entries(deps as Json)) {
+            if (typeof spec === "string") entries.push([name, spec])
+        }
     }
-    return names
+    return entries
+}
+
+/** The names of all the dependencies, in every dependency field. */
+export function dependencyNames(pkg: PackageFile): string[] {
+    return dependencyEntries(pkg).map(([name]) => name)
 }

@@ -9,13 +9,23 @@
  * 2. rewrites the dependencies on "@tolokoban/x" as npm aliases:
  *      "@tolokoban/ui": "^0.9.0"  →  "@tolokoban/ui": "npm:tolokoban.ui@^0.9.0"
  *    so the source code (`import … from "@tolokoban/ui"`) does not change;
- * 3. writes the npm.tolokoban.org block of the .npmrc.
+ * 3. writes the npm.tolokoban.org block of the .npmrc, with one line per
+ *    scope found in the whole dependency tree.
  */
 import { existsSync, writeFileSync } from "node:fs"
 import { join, relative } from "node:path"
 import { bold, cyan, dim, green, magenta, red, yellow } from "./colors.js"
-import { migrateNpmrc } from "./npmrc.js"
-import { type Change, REGISTRY, migratePackage, readPackage, serializePackage } from "./package.js"
+import { foreignScopes, isWalked, migrateNpmrc } from "./npmrc.js"
+import {
+    type Change,
+    type PackageFile,
+    REGISTRY,
+    dependencyEntries,
+    migratePackage,
+    readPackage,
+    serializePackage,
+} from "./package.js"
+import { CACHE_FILE, type TreeResult, dependencyTree } from "./tree.js"
 
 const USAGE = `${bold("npx tolokoban.npm")} [--dry-run]
 
@@ -23,7 +33,8 @@ Moves the project of the current folder (its ${cyan("package.json")}) to npm.tol
   - renames the package ${yellow("@tolokoban/x")} to ${green("tolokoban.x")};
   - rewrites the dependencies on ${yellow("@tolokoban/x")} as ${green('"npm:tolokoban.x@<range>"')} aliases,
     so the imports don't change;
-  - writes the npm.tolokoban.org block of the ${cyan(".npmrc")} (other lines are kept).
+  - writes the npm.tolokoban.org block of the ${cyan(".npmrc")} (other lines are kept),
+    with every scope of the dependency tree (cached in ${dim(CACHE_FILE)}).
 
   ${bold("--dry-run")}   show the changes, write nothing`
 
@@ -63,6 +74,24 @@ async function missingPackages(names: string[]): Promise<string[] | null> {
     }
 }
 
+/** The dependency tree of `pkg`, with a progress line on a terminal. */
+async function readTree(pkg: PackageFile, dir: string): Promise<TreeResult> {
+    const foreign = foreignScopes(dir)
+    const tty = Boolean(process.stdout.isTTY)
+    let last = 0
+    const tree = await dependencyTree(
+        dependencyEntries(pkg),
+        (name) => !isWalked(name, foreign),
+        (packages) => {
+            if (!tty || Date.now() - last < 100) return
+            last = Date.now()
+            process.stdout.write(`\r${dim(`Reading the dependency tree: ${packages} packages...`)}`)
+        }
+    )
+    if (tty) process.stdout.write("\r\x1b[K")
+    return tree
+}
+
 async function main() {
     const { dryRun } = parseArgs(process.argv.slice(2))
     const dir = process.cwd()
@@ -79,7 +108,8 @@ async function main() {
     console.log(`${magenta(bold("tolokoban.npm"))} ${dim(dir)}\n`)
 
     const { changes, kept, dependsOn } = migratePackage(pkg)
-    const npmrc = migrateNpmrc(pkg, dir)
+    const tree = await readTree(pkg, dir)
+    const npmrc = migrateNpmrc(pkg, dir, tree)
 
     console.log(bold("package.json"))
     if (changes.length === 0) console.log(`  ${dim("nothing to change")}`)
@@ -93,6 +123,13 @@ async function main() {
     else {
         console.log(`  ${cyan("registry")}=${green(REGISTRY)}`)
         console.log(`  ${npmrc.scopes.length} scope${npmrc.scopes.length === 1 ? "" : "s"} from npmjs.org: ${npmrc.scopes.map(green).join(dim(", "))}`)
+    }
+    const fromCache = tree.fetched === 0 ? "all from the cache" : `${tree.fetched} downloaded, the rest from the cache`
+    console.log(`  ${dim(`dependency tree: ${tree.packages} packages (${fromCache})`)}`)
+    if (tree.failed.length > 0) {
+        const shown = tree.failed.slice(0, 5).map(yellow).join(dim(", "))
+        const more = tree.failed.length > 5 ? dim(` and ${tree.failed.length - 5} more`) : ""
+        console.log(`  ${yellow("!")} Could not read the dependencies of ${shown}${more}: some scopes may be missing.`)
     }
     if (npmrc.otherScopes.length > 0) {
         console.log(`  ${dim("kept on their own registry:")} ${npmrc.otherScopes.map(yellow).join(dim(", "))}`)
