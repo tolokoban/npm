@@ -1,10 +1,39 @@
-Ok, let's try this.
-Please implement such a server with all the PHP code in `www/`.
+I want you to add `npm run deploy` to this project.
+It will compile the Typescript in `src/` into `dist/`. Then it will deploy the content of `dist/` to `npm.tolokoban.org` under the name `tolokoban.npm`.
+Users will use this in a folder with a `package.json` file in it. Example: `npx tolokoban.npm`.
 
-There should be a `maintenance.php` file that will replace the `index.php` and return a maintenance HTTP error code. So, while we are sending updated files to the server, `index.php` will be temporary replaced with the content of `maintenance.php`.
+The script must use colors in the terminal.
+It will check the `package.json` for the package name. If it is something like `@tolokoban/*`, rename it into `tolokoban.*`.
+Then check all the dependencies for `@tolokoban/*` and replace them with `tolokoban.*`.
+Finally, adapt the `.npmrc` as in the following example :
 
-I also need the script:
+<example>
+//registry.npmjs.org/:_authToken=${NPM_TOKEN}
 
-- `npm run deploy`: update the website with the content of `www/`. First, put the site in maintenance, then send all the files from `www/` (`index.php` must be sent last).
+# --- npm.tolokoban.org (written by `npx tolokoban.npm`) ---
 
-Add, yes, I ned a `README.md` file here to explain how to use this remote registry in my projects (for publishing and for downloading packages).
+# npm.tolokoban.org serves the tolokoban.* packages and redirects the other
+
+# unscoped ones to npmjs.org. Its web server refuses the scoped names
+
+# ("@scope%2fname"), so each scope used here comes straight from npmjs.org
+
+# Installing a package of a new scope? Add its line here, or you get a 404
+
+registry=<https://npm.tolokoban.org/>
+@biomejs:registry=<https://registry.npmjs.org/>
+@exodus:registry=<https://registry.npmjs.org/>
+@hapi:registry=<https://registry.npmjs.org/>
+@loaders.gl:registry=<https://registry.npmjs.org/>
+@math.gl:registry=<https://registry.npmjs.org/>
+@oxfmt:registry=<https://registry.npmjs.org/>
+@oxlint:registry=<https://registry.npmjs.org/>
+@probe.gl:registry=<https://registry.npmjs.org/>
+@standard-schema:registry=<https://registry.npmjs.org/>
+@types:registry=<https://registry.npmjs.org/>
+
+# --- end of npm.tolokoban.org ---
+
+</example>
+
+I will also need a `npm run deploy` to deploy this script to be used as `npx tolokoban.npm`.

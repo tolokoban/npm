@@ -71,7 +71,9 @@ function parseArgs(args) {
 /* Crawling                                                                */
 /* ---------------------------------------------------------------------- */
 
-const git = (repo, ...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", maxBuffer: 512 * 1024 * 1024 })
+const git = (repo, ...args) => gitInput(repo, undefined, ...args)
+const gitInput = (repo, input, ...args) =>
+    execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", input, maxBuffer: 512 * 1024 * 1024 })
 
 /**
  * Walk `root` (skipping node_modules and symlinks) and return the git
@@ -286,6 +288,20 @@ const statusLines = (repo) =>
         .split("\n")
         .filter(Boolean)
 
+/**
+ * `git add -A`, then unstage what is in a node_modules folder. (Excluding them
+ * with a pathspec in `git add` fails where .gitignore already ignores them.)
+ */
+function stageAll(repo) {
+    git(repo, "add", "-A")
+    const inNodeModules = git(repo, "diff", "--cached", "--name-only", "-z")
+        .split("\0")
+        .filter((path) => path.split("/").includes("node_modules"))
+    if (inNodeModules.length > 0) {
+        gitInput(repo, inNodeModules.join("\0"), "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul")
+    }
+}
+
 function commit(repo, message, allowEmpty) {
     const args = ["commit", "--no-verify", "-q", "-m", message]
     if (allowEmpty) args.push("--allow-empty")
@@ -308,6 +324,13 @@ const isIgnored = (repo, file) => {
 
 const options = parseArgs(process.argv.slice(2))
 const rel = (path) => relative(options.root, path) || "."
+
+/** Bold colors, only in a terminal (and not if NO_COLOR is set). */
+const useColor = process.stdout.isTTY && !process.env.NO_COLOR
+const style = (code) => (text) => (useColor ? `\x1b[1;${code}m${text}\x1b[0m` : text)
+const cyan = style(36)
+const green = style(32)
+const red = style(31)
 
 console.log(`Crawling ${options.root}…`)
 const { repos, outside } = findRepos(options.root)
@@ -358,9 +381,11 @@ console.log("")
 for (const [repo, items] of plan) {
     const dirty = statusLines(repo).length
     const problem = repoProblem(repo)
+    console.log(cyan(rel(repo)))
     console.log(
-        `■ ${rel(repo)}` +
-            (problem ? `   SKIPPED: ${problem}` : `   (${dirty} uncommitted file${dirty === 1 ? "" : "s"} go into "${BEFORE}")`)
+        problem
+            ? `    SKIPPED: ${problem}`
+            : `    ${dirty} uncommitted file${dirty === 1 ? "" : "s"} go into "${BEFORE}"`
     )
     for (const { pkg, changes, npmrc } of items) {
         console.log(`    ${rel(pkg.file)}`)
@@ -411,13 +436,14 @@ const toPublish = []
 for (const [repo, items] of plan) {
     const problem = repoProblem(repo)
     if (problem) {
-        failures.push(`${rel(repo)}: ${problem}`)
+        console.log(`${red(rel(repo))}: ${problem}`)
+        failures.push(`${red(rel(repo))}: ${problem}`)
         continue
     }
     let before = null
     try {
         // 1. "Before": everything as it is now. Refuse to commit a literal token.
-        git(repo, "add", "-A", "--", ".", ...NOT_NODE_MODULES)
+        stageAll(repo)
         const staged = git(repo, "diff", "--cached", "--name-only", "-z").split("\0").filter(Boolean)
         const leaks = staged.filter((path) => basename(path) === ".npmrc" && hasLiteralToken(readIfExists(join(repo, path))))
         if (leaks.length > 0) {
@@ -444,13 +470,14 @@ for (const [repo, items] of plan) {
         // 3. "After".
         git(repo, "add", "--", ...written)
         const after = commit(repo, AFTER, false)
-        console.log(`✓ ${rel(repo)}: ${before} → ${after}`)
+        console.log(`${green(rel(repo))}: ${before} → ${after}`)
     } catch (error) {
         const message = String(error.stderr || error.message).trim().split("\n")[0]
-        failures.push(
-            `${rel(repo)}: ${message}` +
-                (before ? `\n    Back to the state before: git -C "${repo}" reset --hard ${before}` : "")
-        )
+        const failure =
+            `${red(rel(repo))}: ${message}` +
+            (before ? `\n    Back to the state before: git -C "${repo}" reset --hard ${before}` : "")
+        console.log(failure)
+        failures.push(failure)
     }
 }
 
@@ -466,7 +493,7 @@ if (toPublish.length > 0) {
     )
 }
 if (failures.length > 0) {
-    console.error("\nFAILED:")
+    console.error(`\n${red(`FAILED (${failures.length}):`)}`)
     for (const failure of failures) console.error(`  ${failure}`)
     process.exitCode = 1
 }

@@ -1,7 +1,7 @@
 <?php
 /**
  * Registry settings. This file contains no secret: it is committed and
- * uploaded by `npm run deploy`.
+ * uploaded by `npm run deploy:www`.
  * The publication tokens are in "tokens.json" on the server, managed by
  * `npm run token` (only their SHA-256 hashes are stored).
  */

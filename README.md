@@ -41,7 +41,8 @@ redirects the other unscoped ones to npmjs.org. The other lines send each scope 
 npmjs.org. **If you add a dependency from a new scope, add its line**, or npm answers 404 for
 `@scope%2fname`.
 
-`npm run migrate` writes this file for you (see "Migrating the projects" below).
+`npx tolokoban.npm` writes this file for one project, `npm run migrate` for all of them (see
+"Migrating the projects" below).
 
 ### Installing packages
 
@@ -97,6 +98,31 @@ npm dist-tag add tolokoban.my-lib@2.0.0-beta.1 beta     # manage dist-tags
 
 ## Migrating the projects
 
+### One project: `npx tolokoban.npm`
+
+In a folder with a `package.json`:
+
+```sh
+npx --registry=https://npm.tolokoban.org/ tolokoban.npm             # do it
+npx --registry=https://npm.tolokoban.org/ tolokoban.npm --dry-run   # only show the changes
+```
+
+(`--registry` is needed as long as the folder has no `.npmrc` routing to npm.tolokoban.org:
+`tolokoban.npm` is not on npmjs.org.)
+
+It renames the package `@tolokoban/x` to `tolokoban.x`, rewrites the dependencies on `@tolokoban/x`
+as aliases (as `npm run migrate` does, see below), sets `publishConfig.registry` to npm.tolokoban.org
+in every `tolokoban.*` package (even `"private": true`: `npm publish` then never sends it to
+npmjs.org, whatever the `.npmrc` says), and writes the npm.tolokoban.org block of the `.npmrc`. The other lines of the `.npmrc` (tokens…) are
+kept, and so are the scopes it sends to another registry. It warns about the `tolokoban.*`
+dependencies that aren't published yet. It commits nothing: run `npm install` afterwards.
+
+Its source is in `src/` (TypeScript). `npm run deploy` compiles it into `dist/` and publishes it as
+`tolokoban.npm`, with the next patch version (`npm run deploy -- 2.0.0` to choose the version).
+It needs the token of this machine (`npm run token`).
+
+### All the projects: `npm run migrate`
+
 `npm run migrate` moves the projects of `~/Code/github` from `@tolokoban/*` to `tolokoban.*`:
 
 ```sh
@@ -149,7 +175,7 @@ The password is never stored: the script asks for it at each run.
 
 ```sh
 npm install
-npm run deploy
+npm run deploy:www
 ```
 
 On the first connection, the script shows the server's fingerprint (`SHA256:…`) and asks
@@ -165,7 +191,7 @@ The deploy script:
 4. checks that the registry answers: `/tolokoban.deploy-check` must get a 404 in JSON from PHP,
    and `/left-pad` a redirect to npmjs.org. Otherwise it prints a warning.
 
-If the deployment fails halfway, the site stays in maintenance. Run `npm run deploy` again.
+If the deployment fails halfway, the site stays in maintenance. Run `npm run deploy:www` again.
 
 It never touches the remote `tokens.json` (managed by `npm run token`) or the `storage/` folder.
 The PHP script stores the packages in `storage/`, next to `index.php`. It creates the folder
@@ -188,7 +214,7 @@ npm run token -- list             # list the tokens (the one in ~/.npmrc is mark
 npm run token -- revoke laptop    # revoke a token, for instance of a lost machine
 ```
 
-Every command connects with the same SFTP settings as `npm run deploy`. Before changing anything,
+Every command connects with the same SFTP settings as `npm run deploy:www`. Before changing anything,
 it says what it is about to do and asks for confirmation.
 
 Creating a token:
@@ -204,7 +230,7 @@ To set up a new machine, clone this repository there and run `npm install` and `
 If you revoke the token of the machine you're working on, its line is also removed from `~/.npmrc`.
 
 The other settings (`baseUrl`, `upstream`) are in `www/config.php`, which holds no secret.
-It is committed and uploaded by `npm run deploy`.
+It is committed and uploaded by `npm run deploy:www`.
 
 ### 4. Check
 
@@ -213,7 +239,11 @@ curl https://npm.tolokoban.org/-/ping                     # → {}
 npm whoami --registry https://npm.tolokoban.org/          # → the name of this machine's token
 ```
 
-Open <https://npm.tolokoban.org/> in a browser to see the hosted packages.
+Open <https://npm.tolokoban.org/> in a browser to see the hosted packages. Each name links to the
+page of the package (`/-/web/<name>`, or `/-/web/<name>/<version>`): its versions, the link to its
+sources, its dependencies of each kind and its README. The README is rendered in the browser with
+[marked](https://marked.js.org/) and [DOMPurify](https://github.com/cure53/DOMPurify), loaded from
+jsDelivr; without them, the raw Markdown is shown.
 
 ## Files
 
@@ -223,7 +253,9 @@ Open <https://npm.tolokoban.org/> in a browser to see the hosted packages.
 | `www/maintenance.php` | Uploaded as `index.php` during deployments (HTTP 503).       |
 | `www/.htaccess`       | Sends every request to `index.php`.                          |
 | `www/config.php`      | Settings: public URL, upstream registry.                     |
-| `scripts/deploy.mjs`  | `npm run deploy`.                                            |
+| `scripts/deploy.mjs`  | `npm run deploy:www`: uploads `www/` to the server.          |
+| `src/`                | The `npx tolokoban.npm` CLI (TypeScript).                    |
+| `scripts/deploy-npx.mjs` | `npm run deploy`: builds `src/` and publishes `tolokoban.npm`. |
 | `deploy.json`         | Deployment settings (SFTP).                                  |
 | `scripts/token.mjs`   | `npm run token`.                                             |
 | `scripts/migrate.mjs` | `npm run migrate`: moves the projects to `tolokoban.*`.      |

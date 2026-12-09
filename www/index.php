@@ -4,6 +4,7 @@
  *
  * Supported endpoints:
  *   GET  /                                   HTML list of hosted packages
+ *   GET  /-/web/<name>[/<version>]           HTML page of a package (latest by default)
  *   GET  /-/ping                             health check
  *   GET  /-/whoami                           name of the token owner (auth)
  *   GET  /<name>                             package metadata ("packument")
@@ -79,6 +80,19 @@ function route(array $config): void
         if ($rest === 'whoami') {
             expectMethod($method, 'GET');
             sendJson(200, ['username' => requireAuth()]);
+            return;
+        }
+        if (str_starts_with($rest, 'web/')) {
+            expectMethod($method, 'GET');
+            $target = substr($rest, 4);
+            $version = null;
+            if (!preg_match(NAME_RE, $target)) {
+                $slash = strrpos($target, '/');
+                if ($slash === false) throw new HttpError(400, 'Invalid package name');
+                $version = substr($target, $slash + 1);
+                $target = substr($target, 0, $slash);
+            }
+            packagePage(packageName($target), $version);
             return;
         }
         if (preg_match('#^package/(.+)/dist-tags(?:/([^/]+))?$#', $rest, $m)) {
@@ -228,8 +242,9 @@ function homePage(array $config): void
         $latest = $pk->{'dist-tags'}->latest ?? '?';
         $desc = $pk->description ?? '';
         $rows .= sprintf(
-            "<tr><td><code>%s</code></td><td>%s</td><td>%s</td></tr>\n",
-            h($name), h((string)$latest), h((string)$desc)
+            "<tr><td><a href=\"%s\" title=\"%s\"><code>%s</code></a></td><td>%s</td><td>%s</td></tr>\n",
+            h(pageUrl($name)), h($name), h(isLocal($name) ? substr($name, strlen(LOCAL_PREFIX)) : $name),
+            h((string)$latest), h((string)$desc)
         );
     }
     if ($rows === '') $rows = '<tr><td colspan="3"><em>No package yet.</em></td></tr>';
@@ -260,6 +275,186 @@ td, th { text-align: left; padding: .3rem .6rem; border-bottom: 1px solid #ccc; 
 </body>
 </html>
 HTML;
+}
+
+/**
+ * HTML page of one version of a package: the versions on the left, the
+ * details (source link, dependencies, README) on the right.
+ * The README is rendered client-side (marked + DOMPurify); without
+ * JavaScript, its raw Markdown stays visible.
+ */
+function packagePage(string $name, ?string $versionOrTag): void
+{
+    $pk = (isLocal($name) ? readPackument($name) : null)
+        ?? throw new HttpError(404, "Package $name not found");
+    $tags = get_object_vars($pk->{'dist-tags'} ?? new stdClass());
+    $version = $versionOrTag === null
+        ? (string)($tags['latest'] ?? '')
+        : (string)($tags[$versionOrTag] ?? $versionOrTag);
+    $manifest = $pk->versions->{$version} ?? null;
+    if (!$manifest instanceof stdClass) {
+        throw new HttpError(404, "Version " . ($versionOrTag ?? 'latest') . " of $name not found");
+    }
+
+    // Versions, newest first, with their dist-tags.
+    $versions = array_keys(get_object_vars($pk->versions));
+    usort($versions, fn($a, $b) => version_compare((string)$b, (string)$a));
+    $tagsOf = [];
+    foreach ($tags as $tag => $v) $tagsOf[(string)$v][] = (string)$tag;
+    $items = '';
+    foreach ($versions as $v) {
+        $v = (string)$v;
+        $label = h($v);
+        if (isset($tagsOf[$v])) $label .= ' <small>' . h(implode(', ', $tagsOf[$v])) . '</small>';
+        $items .= $v === $version
+            ? "<li><b>$label</b></li>\n"
+            : '<li><a href="' . h(pageUrl($name, $v)) . "\">$label</a></li>\n";
+    }
+
+    $source = sourceUrl($manifest->repository ?? $pk->repository ?? null)
+        ?? (is_string($manifest->homepage ?? $pk->homepage ?? null) ? ($manifest->homepage ?? $pk->homepage) : null);
+    $sourceHtml = $source !== null && preg_match('#^https?://#i', $source)
+        ? '<p>Sources: <a href="' . h($source) . '">' . h($source) . '</a></p>'
+        : '<p><em>No link to the sources.</em></p>';
+
+    $description = is_string($manifest->description ?? null)
+        ? '<p>' . h($manifest->description) . '</p>' : '';
+
+    $sections = '';
+    $types = [
+        'dependencies' => 'Dependencies',
+        'devDependencies' => 'Dev dependencies',
+        'peerDependencies' => 'Peer dependencies',
+        'optionalDependencies' => 'Optional dependencies',
+        'bundleDependencies' => 'Bundled dependencies',
+    ];
+    foreach ($types as $key => $title) {
+        $deps = $manifest->{$key} ?? null;
+        if ($key === 'bundleDependencies') $deps ??= $manifest->bundledDependencies ?? null;
+        if (is_array($deps)) $deps = array_fill_keys(array_map('strval', $deps), '');
+        elseif ($deps instanceof stdClass) $deps = get_object_vars($deps);
+        else continue;
+        if (count($deps) === 0) continue;
+        ksort($deps);
+        $rows = '';
+        foreach ($deps as $dep => $range) {
+            $dep = (string)$dep;
+            $depHtml = '<code>' . h($dep) . '</code>';
+            if (isLocal($dep)) $depHtml = '<a href="' . h(pageUrl($dep)) . "\">$depHtml</a>";
+            $rows .= "<tr><td>$depHtml</td><td><code>" . h(is_string($range) ? $range : '') . "</code></td></tr>\n";
+        }
+        $sections .= '<details><summary>' . h($title) . ' (' . count($deps) . ")</summary>\n<table>\n$rows</table>\n</details>\n";
+    }
+    if ($sections === '') $sections = "<p><em>No dependencies.</em></p>\n";
+
+    // npm writes this text when the package has no README.
+    $clean = fn($text) => is_string($text) && trim($text) !== '' && $text !== 'ERROR: No README data found!' ? $text : '';
+    // Old manifests may lack it: the top-level README is the one of the last publication.
+    $readme = $clean($manifest->readme ?? null)
+        ?: (($tags['latest'] ?? null) === $version ? $clean($pk->readme ?? null) : '');
+    $readmeHtml = trim($readme) === ''
+        ? '<p><em>No README.</em></p>'
+        : '<pre id="readme-raw">' . h($readme) . '</pre>';
+
+    $home = h(pageUrl(null));
+    $title = h("$name@$version");
+    $nameHtml = h($name);
+    $versionHtml = h($version);
+    http_response_code(200);
+    header('Content-Type: text/html; charset=utf-8');
+    echo <<<HTML
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{$title}</title>
+<style>
+body { font-family: system-ui, sans-serif; max-width: 75rem; margin: 2rem auto; padding: 0 1rem; }
+.layout { display: grid; grid-template-columns: auto 1fr; gap: 2rem; align-items: start; }
+nav { position: sticky; top: 1rem; max-height: calc(100vh - 2rem); overflow-y: auto; border-right: 1px solid #ccc; padding-right: 1.5rem; }
+nav ul { list-style: none; margin: 0; padding: 0; }
+nav li { padding: .15rem 0; white-space: nowrap; }
+nav small { color: #666; }
+main { min-width: 0; }
+h1 { margin-top: 0; }
+table { border-collapse: collapse; }
+td, th { text-align: left; padding: .2rem .6rem; border-bottom: 1px solid #ccc; }
+pre { overflow-x: auto; background: #f4f4f4; padding: .6rem; }
+details { margin: .4rem 0; }
+summary { cursor: pointer; font-weight: bold; }
+details table { margin: .4rem 0 .4rem 1rem; }
+#readme { border-top: 1px solid #ccc; margin-top: 2rem; }
+#readme img { max-width: 100%; }
+footer { margin-top: 2rem; padding-top: 1rem; border-top: 1px solid #ccc; }
+</style>
+</head>
+<body>
+<div class="layout">
+<nav>
+<h3>Versions</h3>
+<ul>
+{$items}</ul>
+</nav>
+<main>
+<h1>{$nameHtml}</h1>
+<h2>{$versionHtml}</h2>
+{$description}
+{$sourceHtml}
+{$sections}
+<div id="readme">
+{$readmeHtml}
+</div>
+</main>
+</div>
+<footer><a href="{$home}">&larr; Back to the list of packages</a></footer>
+<script src="https://cdn.jsdelivr.net/npm/marked@15.0.12/marked.min.js" integrity="sha384-948ahk4ZmxYVYOc+rxN1H2gM1EJ2Duhp7uHtZ4WSLkV4Vtx5MUqnV+l7u9B+jFv+" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.6/dist/purify.min.js" integrity="sha384-JEyTNhjM6R1ElGoJns4U2Ln4ofPcqzSsynQkmEc/KGy6336qAZl70tDLufbkla+3" crossorigin="anonymous"></script>
+<script>
+(function () {
+    var raw = document.getElementById('readme-raw');
+    if (!raw || !window.marked || !window.DOMPurify) return;
+    var div = document.createElement('div');
+    div.innerHTML = DOMPurify.sanitize(marked.parse(raw.textContent));
+    raw.replaceWith(div);
+})();
+</script>
+</body>
+</html>
+HTML;
+}
+
+/**
+ * URL of the package page (of a given version), or of the home page when
+ * $name is null. Relative to the host, so it works on any domain.
+ */
+function pageUrl(?string $name, ?string $version = null): string
+{
+    $base = rtrim(str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/')), '/');
+    if ($name === null) return "$base/";
+    $url = "$base/-/web/" . str_replace('%40', '@', implode('/', array_map('rawurlencode', explode('/', $name))));
+    return $version === null ? $url : $url . '/' . rawurlencode($version);
+}
+
+/**
+ * Browsable URL of the "repository" field of a package.json:
+ * "git+https://host/x.git", "git@github.com:u/r.git", "github:u/r", "u/r"…
+ */
+function sourceUrl(mixed $repository): ?string
+{
+    $url = $repository instanceof stdClass ? ($repository->url ?? null) : $repository;
+    if (!is_string($url) || $url === '') return null;
+    $hosts = ['github' => 'https://github.com/', 'gitlab' => 'https://gitlab.com/', 'bitbucket' => 'https://bitbucket.org/'];
+    if (preg_match('#^(github|gitlab|bitbucket):(.+)$#', $url, $m)) $url = $hosts[$m[1]] . $m[2];
+    elseif (preg_match('#^[\w.-]+/[\w.-]+$#', $url)) $url = $hosts['github'] . $url;
+    elseif (preg_match('#^(?:ssh://)?git@([^:/]+)[:/](.+)$#', $url, $m)) $url = "https://$m[1]/$m[2]";
+    $url = preg_replace('#^git\+#', '', $url);
+    $url = preg_replace('#^git://#', 'https://', $url);
+    $url = preg_replace('#\.git$#', '', $url);
+    if ($repository instanceof stdClass && is_string($repository->directory ?? null) && str_contains($url, 'github.com')) {
+        $url .= '/tree/HEAD/' . ltrim($repository->directory, '/');
+    }
+    return $url;
 }
 
 /* ------------------------------------------------------------------------ */

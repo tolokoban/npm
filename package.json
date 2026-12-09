@@ -1,17 +1,21 @@
 {
     "name": "npm-registry",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "private": true,
     "description": "Self-hosted npm registry in PHP",
     "type": "module",
     "scripts": {
-        "deploy": "node scripts/deploy.mjs",
+        "build": "tsc && node -e \"require('node:fs').copyFileSync('src/README.md', 'dist/README.md')\"",
+        "js:deploy": "node scripts/deploy-npx.mjs",
+        "www:deploy": "node scripts/deploy.mjs",
         "token": "node scripts/token.mjs",
         "migrate": "node scripts/migrate.mjs"
     },
     "author": "Tolokoban",
     "license": "GPL-3.0",
     "devDependencies": {
-        "ssh2-sftp-client": "^13.0.1"
+        "@types/node": "^26.6.11",
+        "ssh2-sftp-client": "^13.0.1",
+        "typescript": "^7.0.2"
     }
 }

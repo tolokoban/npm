@@ -100,7 +100,7 @@ try {
 } catch (error) {
     console.error(`\n${error instanceof Error ? error.message : error}`)
     if (inMaintenance) {
-        console.error("\nThe site is still in maintenance mode: run `npm run deploy` again.")
+        console.error("\nThe site is still in maintenance mode: run `npm run deploy:www` again.")
     }
     process.exitCode = 1
 } finally {
