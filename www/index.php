@@ -1,0 +1,460 @@
+<?php
+/**
+ * Minimal self-hosted npm registry.
+ *
+ * Supported endpoints:
+ *   GET  /                                   HTML list of hosted packages
+ *   GET  /-/ping                             health check
+ *   GET  /-/whoami                           name of the token owner (auth)
+ *   GET  /<name>                             package metadata ("packument")
+ *   GET  /<name>/<version|tag>               metadata of a single version
+ *   GET  /<name>/-/<file>.tgz                tarball
+ *   PUT  /<name>                             publish a new version (auth)
+ *   GET  /-/package/<name>/dist-tags         list dist-tags
+ *   PUT  /-/package/<name>/dist-tags/<tag>   set a dist-tag (auth)
+ *   DELETE /-/package/<name>/dist-tags/<tag> remove a dist-tag (auth)
+ *
+ * <name> may be scoped: "@scope/name", or URL-encoded "@scope%2fname".
+ * Packages that are not hosted here are redirected to the upstream registry.
+ */
+
+declare(strict_types=1);
+
+const STORAGE = __DIR__ . '/storage';
+const NAME_RE = '/^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/';
+const FILE_RE = '/^[A-Za-z0-9][A-Za-z0-9._~+-]*\.tgz$/';
+const VERSION_RE = '/^[0-9A-Za-z][0-9A-Za-z.+-]*$/';
+const JSON_FLAGS = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE;
+
+final class HttpError extends Exception
+{
+    public function __construct(public readonly int $status, string $message)
+    {
+        parent::__construct($message);
+    }
+}
+
+try {
+    $config = loadConfig();
+    route($config);
+} catch (HttpError $e) {
+    sendJson($e->status, ['error' => $e->getMessage()]);
+} catch (Throwable $e) {
+    error_log('[npm registry] ' . $e);
+    sendJson(500, ['error' => 'Internal server error']);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Routing                                                                   */
+/* ------------------------------------------------------------------------ */
+
+function route(array $config): void
+{
+    $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+    if ($method === 'HEAD') $method = 'GET';
+    $path = requestPath();
+
+    if ($path === '') {
+        expectMethod($method, 'GET');
+        homePage($config);
+        return;
+    }
+
+    if (str_starts_with($path, '-/')) {
+        $rest = substr($path, 2);
+        if ($rest === 'ping') {
+            sendJson(200, new stdClass());
+            return;
+        }
+        if ($rest === 'whoami') {
+            expectMethod($method, 'GET');
+            sendJson(200, ['username' => requireAuth($config)]);
+            return;
+        }
+        if (preg_match('#^package/(.+)/dist-tags(?:/([^/]+))?$#', $rest, $m)) {
+            distTags($config, $method, packageName($m[1]), $m[2] ?? null);
+            return;
+        }
+        throw new HttpError(404, 'Not found');
+    }
+
+    // Tarball: <name>/-/<file>
+    $pos = strpos($path, '/-/');
+    if ($pos !== false) {
+        expectMethod($method, 'GET');
+        serveTarball(packageName(substr($path, 0, $pos)), substr($path, $pos + 3));
+        return;
+    }
+
+    if (preg_match(NAME_RE, $path)) {
+        if ($method === 'PUT') {
+            publish($config, $path);
+            return;
+        }
+        expectMethod($method, 'GET');
+        servePackument($config, $path);
+        return;
+    }
+
+    // <name>/<version or tag>
+    $slash = strrpos($path, '/');
+    if ($slash !== false) {
+        expectMethod($method, 'GET');
+        serveVersion(packageName(substr($path, 0, $slash)), substr($path, $slash + 1));
+        return;
+    }
+
+    throw new HttpError(404, 'Not found');
+}
+
+/**
+ * Path of the request, relative to the folder of this script, URL-decoded
+ * (so "@scope%2fname" becomes "@scope/name"), without leading/trailing "/".
+ */
+function requestPath(): string
+{
+    $uri = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
+    $base = rtrim(str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/')), '/');
+    if ($base !== '' && str_starts_with($uri, $base . '/')) {
+        $uri = substr($uri, strlen($base));
+    }
+    if ($uri === '/index.php') $uri = '/';
+    return trim(rawurldecode($uri), '/');
+}
+
+function expectMethod(string $method, string $expected): void
+{
+    if ($method !== $expected) throw new HttpError(405, "Method $method not allowed here");
+}
+
+function packageName(string $name): string
+{
+    if (!preg_match(NAME_RE, $name)) throw new HttpError(400, 'Invalid package name');
+    return $name;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Read endpoints                                                            */
+/* ------------------------------------------------------------------------ */
+
+function servePackument(array $config, string $name): void
+{
+    $pk = readPackument($name);
+    if ($pk === null) {
+        $upstream = $config['upstream'];
+        if (!$upstream) throw new HttpError(404, "Package $name not found");
+        $encoded = str_replace('%40', '@', rawurlencode($name));
+        header('Location: ' . rtrim($upstream, '/') . '/' . $encoded, true, 302);
+        return;
+    }
+    header('Cache-Control: no-cache');
+    sendJson(200, $pk);
+}
+
+function serveVersion(string $name, string $versionOrTag): void
+{
+    $pk = readPackument($name) ?? throw new HttpError(404, "Package $name not found");
+    $version = $pk->{'dist-tags'}->{$versionOrTag} ?? $versionOrTag;
+    $manifest = $pk->versions->{$version}
+        ?? throw new HttpError(404, "Version $versionOrTag of $name not found");
+    sendJson(200, $manifest);
+}
+
+function serveTarball(string $name, string $file): void
+{
+    if (!preg_match(FILE_RE, $file)) throw new HttpError(400, 'Invalid file name');
+    $path = packageDir($name) . '/' . $file;
+    if (!is_file($path)) throw new HttpError(404, 'Tarball not found');
+    http_response_code(200);
+    header('Content-Type: application/octet-stream');
+    header('Content-Length: ' . filesize($path));
+    header('Cache-Control: public, max-age=31536000, immutable');
+    readfile($path);
+}
+
+function homePage(array $config): void
+{
+    $rows = '';
+    foreach (listPackages() as $name) {
+        $pk = readPackument($name);
+        if ($pk === null) continue;
+        $latest = $pk->{'dist-tags'}->latest ?? '?';
+        $desc = $pk->description ?? '';
+        $rows .= sprintf(
+            "<tr><td><code>%s</code></td><td>%s</td><td>%s</td></tr>\n",
+            h($name), h((string)$latest), h((string)$desc)
+        );
+    }
+    if ($rows === '') $rows = '<tr><td colspan="3"><em>No package yet.</em></td></tr>';
+    $url = h(baseUrl($config));
+    http_response_code(200);
+    header('Content-Type: text/html; charset=utf-8');
+    echo <<<HTML
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>npm registry</title>
+<style>
+body { font-family: system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+table { border-collapse: collapse; width: 100%; }
+td, th { text-align: left; padding: .3rem .6rem; border-bottom: 1px solid #ccc; }
+</style>
+</head>
+<body>
+<h1>npm registry</h1>
+<p>Registry URL: <code>{$url}/</code></p>
+<table>
+<thead><tr><th>Package</th><th>Latest</th><th>Description</th></tr></thead>
+<tbody>
+{$rows}
+</tbody>
+</table>
+</body>
+</html>
+HTML;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Write endpoints                                                           */
+/* ------------------------------------------------------------------------ */
+
+function publish(array $config, string $name): void
+{
+    requireAuth($config);
+    $body = json_decode((string)file_get_contents('php://input'));
+    if (!$body instanceof stdClass) throw new HttpError(400, 'Invalid JSON body');
+    if (($body->name ?? null) !== $name) throw new HttpError(400, 'Package name does not match the URL');
+
+    $versions = get_object_vars($body->versions ?? new stdClass());
+    $attachments = get_object_vars($body->_attachments ?? new stdClass());
+    if (count($versions) !== 1 || count($attachments) !== 1) {
+        throw new HttpError(400, 'Only the publication of one new version is supported');
+    }
+    $version = (string)array_key_first($versions);
+    $manifest = $versions[$version];
+    if (!preg_match(VERSION_RE, $version) || !$manifest instanceof stdClass) {
+        throw new HttpError(400, 'Invalid version');
+    }
+
+    $attKey = (string)array_key_first($attachments);
+    $file = basename(str_replace('\\', '/', $attKey));
+    if (!preg_match(FILE_RE, $file)) throw new HttpError(400, 'Invalid tarball name');
+    $data = base64_decode((string)($attachments[$attKey]->data ?? ''), true);
+    if ($data === false || $data === '') throw new HttpError(400, 'Invalid tarball data');
+    checkIntegrity($manifest, $data);
+
+    $lock = lockPackage($name);
+    try {
+        $pk = readPackument($name) ?? (object)[
+            '_id' => $name,
+            'name' => $name,
+            'dist-tags' => new stdClass(),
+            'versions' => new stdClass(),
+            'time' => new stdClass(),
+        ];
+        if (isset($pk->versions->{$version})) {
+            throw new HttpError(403, "Cannot publish over the previously published version $version");
+        }
+
+        $dir = packageDir($name);
+        if (!is_dir($dir) && !mkdir($dir, 0775, true) && !is_dir($dir)) {
+            throw new RuntimeException("Unable to create $dir");
+        }
+        writeAtomic("$dir/$file", $data);
+
+        $manifest->dist ??= new stdClass();
+        $manifest->dist->tarball = baseUrl($config) . "/$name/-/$file";
+        $pk->versions->{$version} = $manifest;
+
+        foreach (get_object_vars($body->{'dist-tags'} ?? new stdClass()) as $tag => $v) {
+            $pk->{'dist-tags'}->{$tag} = $v;
+        }
+        $pk->{'dist-tags'}->latest ??= $version;
+
+        $now = gmdate('Y-m-d\TH:i:s.000\Z');
+        $pk->time->created ??= $now;
+        $pk->time->modified = $now;
+        $pk->time->{$version} = $now;
+
+        foreach (['description', 'readme', 'license', 'homepage', 'repository', 'keywords', 'author'] as $key) {
+            if (isset($body->{$key})) $pk->{$key} = $body->{$key};
+            elseif (isset($manifest->{$key})) $pk->{$key} = $manifest->{$key};
+        }
+
+        writePackument($name, $pk);
+    } finally {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
+    sendJson(201, ['ok' => true, 'id' => $name, 'version' => $version]);
+}
+
+function checkIntegrity(stdClass $manifest, string $data): void
+{
+    $shasum = $manifest->dist->shasum ?? null;
+    if (is_string($shasum) && !hash_equals(strtolower($shasum), sha1($data))) {
+        throw new HttpError(400, 'Tarball shasum mismatch');
+    }
+    $integrity = $manifest->dist->integrity ?? null;
+    if (is_string($integrity) && str_starts_with($integrity, 'sha512-')) {
+        $expected = 'sha512-' . base64_encode(hash('sha512', $data, true));
+        if (!hash_equals($integrity, $expected)) throw new HttpError(400, 'Tarball integrity mismatch');
+    }
+}
+
+function distTags(array $config, string $method, string $name, ?string $tag): void
+{
+    if ($method === 'GET' && $tag === null) {
+        $pk = readPackument($name) ?? throw new HttpError(404, "Package $name not found");
+        sendJson(200, $pk->{'dist-tags'});
+        return;
+    }
+    if ($tag === null || ($method !== 'PUT' && $method !== 'DELETE')) {
+        throw new HttpError(405, "Method $method not allowed here");
+    }
+    requireAuth($config);
+    $lock = lockPackage($name);
+    try {
+        $pk = readPackument($name) ?? throw new HttpError(404, "Package $name not found");
+        if ($method === 'PUT') {
+            $version = json_decode((string)file_get_contents('php://input'));
+            if (!is_string($version) || !isset($pk->versions->{$version})) {
+                throw new HttpError(400, 'Unknown version');
+            }
+            $pk->{'dist-tags'}->{$tag} = $version;
+        } else {
+            if ($tag === 'latest') throw new HttpError(400, 'The "latest" tag cannot be removed');
+            unset($pk->{'dist-tags'}->{$tag});
+        }
+        $pk->time->modified = gmdate('Y-m-d\TH:i:s.000\Z');
+        writePackument($name, $pk);
+    } finally {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
+    sendJson(200, ['ok' => true]);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Authentication                                                            */
+/* ------------------------------------------------------------------------ */
+
+/** Returns the name of the user owning the token, or throws. */
+function requireAuth(array $config): string
+{
+    $header = $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
+    if ($header === '' && function_exists('getallheaders')) {
+        foreach (getallheaders() as $key => $value) {
+            if (strtolower((string)$key) === 'authorization') $header = (string)$value;
+        }
+    }
+    if (!preg_match('/^Bearer\s+(\S+)$/i', $header, $m)) {
+        header('WWW-Authenticate: Bearer');
+        throw new HttpError(401, 'Authentication required');
+    }
+    $hash = hash('sha256', $m[1]);
+    foreach ($config['tokens'] as $user => $tokenHash) {
+        if (is_string($tokenHash) && hash_equals(strtolower($tokenHash), $hash)) return (string)$user;
+    }
+    throw new HttpError(403, 'Invalid token');
+}
+
+/* ------------------------------------------------------------------------ */
+/* Storage                                                                   */
+/* ------------------------------------------------------------------------ */
+
+function packageDir(string $name): string
+{
+    return STORAGE . '/' . $name;
+}
+
+function readPackument(string $name): ?stdClass
+{
+    $file = packageDir($name) . '/packument.json';
+    if (!is_file($file)) return null;
+    $pk = json_decode((string)file_get_contents($file));
+    if (!$pk instanceof stdClass) throw new RuntimeException("Corrupted $file");
+    return $pk;
+}
+
+function writePackument(string $name, stdClass $pk): void
+{
+    writeAtomic(packageDir($name) . '/packument.json', json_encode($pk, JSON_FLAGS | JSON_THROW_ON_ERROR));
+}
+
+function writeAtomic(string $file, string $content): void
+{
+    $tmp = $file . '.tmp-' . bin2hex(random_bytes(4));
+    if (file_put_contents($tmp, $content) === false || !rename($tmp, $file)) {
+        @unlink($tmp);
+        throw new RuntimeException("Unable to write $file");
+    }
+}
+
+/** @return resource */
+function lockPackage(string $name)
+{
+    ensureStorage();
+    $lock = fopen(STORAGE . '/.lock-' . md5($name), 'c');
+    if ($lock === false || !flock($lock, LOCK_EX)) throw new RuntimeException('Unable to lock package');
+    return $lock;
+}
+
+function ensureStorage(): void
+{
+    if (!is_dir(STORAGE) && !mkdir(STORAGE, 0775, true) && !is_dir(STORAGE)) {
+        throw new RuntimeException('Unable to create the storage folder');
+    }
+    // Defense in depth: the root .htaccess already routes everything here.
+    $htaccess = STORAGE . '/.htaccess';
+    if (!is_file($htaccess)) file_put_contents($htaccess, "Require all denied\n");
+}
+
+/** @return string[] */
+function listPackages(): array
+{
+    $files = array_merge(
+        glob(STORAGE . '/*/packument.json') ?: [],
+        glob(STORAGE . '/@*/*/packument.json') ?: []
+    );
+    $names = array_map(fn($f) => substr(dirname($f), strlen(STORAGE) + 1), $files);
+    sort($names);
+    return $names;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Helpers                                                                   */
+/* ------------------------------------------------------------------------ */
+
+function loadConfig(): array
+{
+    $file = __DIR__ . '/config.php';
+    $config = is_file($file) ? require $file : [];
+    if (!is_array($config)) throw new RuntimeException('config.php must return an array');
+    return $config + [
+        'baseUrl' => null,
+        'tokens' => [],
+        'upstream' => 'https://registry.npmjs.org',
+    ];
+}
+
+function baseUrl(array $config): string
+{
+    if (is_string($config['baseUrl']) && $config['baseUrl'] !== '') return rtrim($config['baseUrl'], '/');
+    $https = ($_SERVER['HTTPS'] ?? '') !== '' && $_SERVER['HTTPS'] !== 'off';
+    $base = rtrim(str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/')), '/');
+    return ($https ? 'https' : 'http') . '://' . ($_SERVER['HTTP_HOST'] ?? 'localhost') . $base;
+}
+
+function sendJson(int $status, mixed $data): void
+{
+    http_response_code($status);
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($data, JSON_FLAGS);
+}
+
+function h(string $text): string
+{
+    return htmlspecialchars($text, ENT_QUOTES, 'UTF-8');
+}

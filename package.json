@@ -1,0 +1,16 @@
+{
+    "name": "npm-registry",
+    "version": "1.0.0",
+    "private": true,
+    "description": "Self-hosted npm registry in PHP",
+    "type": "module",
+    "scripts": {
+        "deploy": "node scripts/deploy.mjs",
+        "token": "node scripts/token.mjs"
+    },
+    "author": "Tolokoban",
+    "license": "GPL-3.0",
+    "devDependencies": {
+        "ssh2-sftp-client": "^13.0.1"
+    }
+}

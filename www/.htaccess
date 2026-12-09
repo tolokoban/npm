@@ -1,0 +1,17 @@
+# Every request is handled by index.php: this also makes config.php and
+# the storage/ folder unreachable from the web.
+
+Options -Indexes
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    # PHP-FPM / CGI often hide the Authorization header from PHP.
+    RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+    RewriteRule ^index\.php$ - [L]
+    RewriteRule ^ index.php [L]
+</IfModule>
+
+# Tarballs can be big: let PHP read large request bodies.
+<IfModule mod_php.c>
+    php_value memory_limit 256M
+</IfModule>
